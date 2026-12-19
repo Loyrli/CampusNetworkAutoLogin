@@ -18,7 +18,6 @@ except ImportError as e:
 
 
 # ---------------------------------------------------------------- 配置区
-XOR_KEY = 0x1B                  # 本部署的混淆密钥，换学校/换门户版本要重新反推
 HOST = os.getenv("EPORTAL_HOST", "192.168.200.2")
 PORT = int(os.getenv("EPORTAL_PORT", "803"))
 LOGIN_PATH = "/eportal/portal/login"
@@ -52,16 +51,24 @@ PROBE_URL = "http://www.baidu.com/"
 
 
 # ---------------------------------------------------------------- 编码层
-def xor_hex(text: str) -> str:
+def derive_xor_key(ip: str) -> int:
+    """密钥 = XOR(wlan_user_ip 每个字符的 ASCII 码)；IP 变则密钥变。"""
+    key = 0
+    for c in ip:
+        key ^= ord(c)
+    return key
+
+
+def xor_hex(text: str, key: int) -> str:
     """明文 -> 逐字节 XOR -> 小写 hex（服务端解密方法的逆运算）。"""
-    return bytes(ord(c) ^ XOR_KEY for c in text).hex()
+    return bytes(ord(c) ^ key for c in text).hex()
 
 
-def enc(text: str, base64_layer: bool = False) -> str:
+def enc(text: str, key: int, base64_layer: bool = False) -> str:
     """按字段编码：可选先 Base64，再统一 XOR+hex。"""
     if base64_layer:
         text = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    return xor_hex(text)
+    return xor_hex(text, key)
 
 
 def rand_prefix(n: int = 6) -> str:
@@ -151,6 +158,8 @@ def fetch_rcn(session: requests.Session) -> str:
 
 # ---------------------------------------------------------------- 构造与解析
 def build_login_url(ip: str, mac: str, rcn: str = "") -> str:
+    # 服务端按它收到的 wlan_user_ip 算密钥，所以必须用最终提交的 ip 现算
+    key = derive_xor_key(ip)
     if CARRIER not in CARRIERS:
         raise ValueError(f"未知服务类型 {CARRIER!r}，可用：{[k for k in CARRIERS if k]}")
     # 空 CARRIER 只是「不加 @后缀」的实现分支，不代表确认存在第五种服务类型
@@ -159,30 +168,30 @@ def build_login_url(ip: str, mac: str, rcn: str = "") -> str:
 
     # 有序 pair 列表：重复的 lang 必须保留；空值字段也要带上
     q = [
-        ("callback",         enc("dr1003")),
-        ("login_method",     enc("1")),
-        ("is_base64encode",  enc("1" if BASE64_LAYER else "0")),
-        ("user_account",     enc(account, BASE64_LAYER)),
-        ("user_password",    enc(PASSWORD, BASE64_LAYER)),
-        ("wlan_user_ip",     enc(ip)),
+        ("callback",         enc("dr1003", key)),
+        ("login_method",     enc("1", key)),
+        ("is_base64encode",  enc("1" if BASE64_LAYER else "0", key)),
+        ("user_account",     enc(account, key, BASE64_LAYER)),
+        ("user_password",    enc(PASSWORD, key, BASE64_LAYER)),
+        ("wlan_user_ip",     enc(ip, key)),
         ("wlan_user_ipv6",   ""),
-        ("wlan_user_mac",    enc(mac)),
-        ("wlan_vlan_id",     enc("0")),
-        ("wlan_ac_ip",       enc(AC_IP)),
-        ("wlan_ac_name",     enc(AC_NAME)),
+        ("wlan_user_mac",    enc(mac, key)),
+        ("wlan_vlan_id",     enc("0", key)),
+        ("wlan_ac_ip",       enc(AC_IP, key)),
+        ("wlan_ac_name",     enc(AC_NAME, key)),
         ("authex_enable",    ""),
-        ("jsVersion",        enc(JS_VERSION)),
+        ("jsVersion",        enc(JS_VERSION, key)),
         ("uuid",             ""),
-        ("terminal_type",    enc(terminal_type)),
-        ("lang",             enc("zh-cn")),          # 混淆层里的语言标签
-        ("user_agent",       enc(UA)),
-        ("enable_r3",        enc("0")),
-        ("mac_type",         enc("0")),
-        ("rcn",              enc(rcn) if (rcn and RCN_ENCRYPTED) else rcn),
-        ("operate",          enc("portal_login")),
-        ("business_type",    enc("1")),
-        ("program_index",    enc(program_index())),
-        ("page_index",       enc(program_index())),
+        ("terminal_type",    enc(terminal_type, key)),
+        ("lang",             enc("zh-cn", key)),          # 混淆层里的语言标签
+        ("user_agent",       enc(UA, key)),
+        ("enable_r3",        enc("0", key)),
+        ("mac_type",         enc("0", key)),
+        ("rcn",              enc(rcn, key) if (rcn and RCN_ENCRYPTED) else rcn),
+        ("operate",          enc("portal_login", key)),
+        ("business_type",    enc("1", key)),
+        ("program_index",    enc(program_index(), key)),
+        ("page_index",       enc(program_index(), key)),
         ("encrypt",          "1"),                   # 明文控制尾巴
         ("v",                str(random.randint(1000, 9999))),
         ("lang",             "zh"),                  # 明文收尾，与上面重复但都要保留
@@ -209,7 +218,7 @@ def judge(data: dict) -> tuple:
     msg = str(data.get("msg", "") or "")
 
     if "解密请求参数方法出现异常" in msg:
-        return False, "编码层被拒：明文参数喂给了解密方法。检查 XOR_KEY、BASE64_LAYER 与哪些字段该混淆"
+        return False, "编码层被拒：明文参数喂给了解密方法。检查密钥派生、BASE64_LAYER 与哪些字段该混淆"
     if "当前页面已超时" in msg or "刷新页面" in msg:
         return False, "rcn / 会话已过期，需重新取一次性令牌再提交"
     if "验证码" in msg or "validCode" in str(data):
